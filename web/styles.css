@@ -274,6 +274,24 @@ input[type="range"] {
   gap: 6px;
 }
 
+.ota-box {
+  margin-top: 4px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.ota-meta {
+  display: flex;
+  justify-content: space-between;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+.ota-meta strong {
+  color: var(--text);
+}
+
 .btn {
   border: none;
   border-radius: 7px;

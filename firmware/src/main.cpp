@@ -2,6 +2,7 @@
 #include <ArduinoJson.h>
 #include <HTTPClient.h>
 #include <Preferences.h>
+#include <Update.h>
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
 #include <driver/rtc_io.h>
@@ -13,6 +14,7 @@
 #include <rom/miniz.h>
 
 #include "driver.h"
+#include "version.h"
 #include <TFT_eSPI.h>
 
 #if __has_include("secrets.h")
@@ -20,6 +22,9 @@
 #else
 #include "secrets.example.h"
 #endif
+
+// Give loopTask 24KB stack (default 8KB is too tight for nested mbedTLS + HTTPClient + ArduinoJson)
+SET_LOOP_TASK_STACK_SIZE(24576);
 
 // -------------------- Hardware Constants --------------------
 static constexpr uint8_t PIN_KEY1 = 2;    // Force Sync / Rotate
@@ -98,12 +103,12 @@ void enterBatteryDeepSleep();
 // -------------------- Persistence Helpers (NVS + RTC) --------------------
 void loadPersistedState() {
     if (prefs.begin("eink_state", false)) {
-        displayedImageId = prefs.getString("imgId", "");
-        lastCommandNonce = prefs.getULong64("nonce", 0ULL);
-        cfg.mount = prefs.getString("mount", "landscape_left");
-        cfg.mode = prefs.getString("mode", "realtime");
-        cfg.pollIntervalSec = max<uint32_t>(30, prefs.getUInt("pollSec", 900));
-        cfg.ledEnabled = prefs.getBool("led", true);
+        displayedImageId = prefs.isKey("imgId") ? prefs.getString("imgId", "") : String("");
+        lastCommandNonce = prefs.isKey("nonce") ? prefs.getULong64("nonce", 0ULL) : 0ULL;
+        cfg.mount = prefs.isKey("mount") ? prefs.getString("mount", "landscape_left") : String("landscape_left");
+        cfg.mode = prefs.isKey("mode") ? prefs.getString("mode", "realtime") : String("realtime");
+        cfg.pollIntervalSec = max<uint32_t>(30, prefs.isKey("pollSec") ? prefs.getUInt("pollSec", 900) : 900);
+        cfg.ledEnabled = prefs.isKey("led") ? prefs.getBool("led", true) : true;
     }
 
     if (rtcSession.magic == RTC_SESSION_MAGIC) {
@@ -204,6 +209,7 @@ void printDiagnostics() {
     Serial.println("\n====================================================");
     Serial.println("  XIAO EE02 - 13.3\" Spectra 6 Firebase Frame");
     Serial.println("====================================================");
+    Serial.printf("Firmware Ver   : v%s\n", FIRMWARE_VERSION);
     Serial.printf("Chip / Flash   : %s (%lu KB Flash)\n",
                   ESP.getChipModel(), (unsigned long)(ESP.getFlashChipSize() / 1024));
     Serial.printf("Internal Heap  : %lu / %lu bytes free\n",
@@ -425,6 +431,7 @@ void reportTelemetry(const char *statusText) {
 
     JsonDocument doc;
     doc["status"] = statusText;
+    doc["fwVersion"] = FIRMWARE_VERSION;
     doc["lastSeenAt"][".sv"] = "timestamp"; // Authoritative Firebase server epoch ms (no NTP overhead!)
     doc["mode"] = cfg.mode;
     doc["pollIntervalSec"] = cfg.pollIntervalSec;
@@ -710,7 +717,145 @@ bool downloadAndDisplayCurrentImage(const String &targetImageId) {
     return true;
 }
 
-// -------------------- Apply Control State (Config + Commands + Image Trigger) --------------------
+// -------------------- Wireless HTTPS Pull OTA Updater --------------------
+bool performHttpsOtaUpdate(const String &targetVer, const String &otaUrl, const String &expectedMd5, uint64_t otaNonce) {
+    if (!otaUrl.startsWith("https://")) {
+        Serial.printf("[OTA] Rejected non-HTTPS OTA URL: %s\n", otaUrl.c_str());
+        return false;
+    }
+
+    float batV = readBatteryVoltage();
+    if (batV > 1.0f && batV < 3.45f) {
+        Serial.printf("[OTA] Battery voltage too low for safe flash (%.2fV < 3.45V); deferring OTA.\n", batV);
+        reportTelemetry("OTA deferred (low battery)");
+        return false;
+    }
+
+    // Free SSE TLS socket (~40KB internal SRAM) before opening OTA HTTPS download stream
+    if (sseConnected) {
+        sseClient.stop();
+        sseConnected = false;
+    }
+
+    String msg = "OTA downloading v" + targetVer + "...";
+    Serial.printf("[OTA] Starting HTTPS OTA update: v%s -> v%s (%s)\n",
+                  FIRMWARE_VERSION, targetVer.c_str(), otaUrl.c_str());
+    reportTelemetry(msg.c_str());
+    setStatusLed(true);
+
+    String attemptKey = targetVer + ":" + String((unsigned long)(otaNonce & 0xFFFFFFFFULL));
+
+    // Allocate 4KB stream buffer in PSRAM/heap (never on loopTask stack!)
+    static constexpr size_t OTA_CHUNK_SIZE = 4096;
+    uint8_t *buf = (uint8_t *)ps_malloc(OTA_CHUNK_SIZE);
+    if (!buf) buf = (uint8_t *)malloc(OTA_CHUNK_SIZE);
+    if (!buf) {
+        setStatusLed(false);
+        reportTelemetry("OTA buffer alloc error");
+        return false;
+    }
+
+    WiFiClientSecure client;
+    client.setInsecure();
+    HTTPClient http;
+    http.setFollowRedirects(HTTPC_FORCE_FOLLOW_REDIRECTS);
+    http.setTimeout(30000);
+
+    // Cache-bust query string to guarantee CDN serves the freshest binary
+    String bustUrl = otaUrl + (otaUrl.indexOf('?') >= 0 ? "&t=" : "?t=") + String(millis());
+    if (!http.begin(client, bustUrl)) {
+        free(buf);
+        setStatusLed(false);
+        reportTelemetry("OTA connect failed");
+        return false;
+    }
+
+    int code = http.GET();
+    if (code != 200) {
+        Serial.printf("[OTA] HTTP GET failed (%d)\n", code);
+        http.end();
+        free(buf);
+        setStatusLed(false);
+        reportTelemetry("OTA HTTP error");
+        return false;
+    }
+
+    int contentLen = http.getSize();
+    size_t updateSize = (contentLen > 0) ? (size_t)contentLen : UPDATE_SIZE_UNKNOWN;
+
+    if (!Update.begin(updateSize, U_FLASH)) {
+        Serial.printf("[OTA] Update.begin failed: %s\n", Update.errorString());
+        http.end();
+        free(buf);
+        setStatusLed(false);
+        reportTelemetry("OTA partition error");
+        return false;
+    }
+
+    if (expectedMd5.length() == 32) {
+        Update.setMD5(expectedMd5.c_str());
+    }
+
+    WiFiClient *stream = http.getStreamPtr();
+    size_t written = 0;
+    uint32_t lastByteMs = millis();
+
+    while (http.connected() && (contentLen < 0 || (int)written < contentLen)) {
+        size_t avail = stream->available();
+        if (avail > 0) {
+            size_t toRead = min(avail, OTA_CHUNK_SIZE);
+            int r = stream->readBytes(buf, toRead);
+            if (r > 0) {
+                if (Update.write(buf, (size_t)r) != (size_t)r) {
+                    Serial.printf("[OTA] Flash write error: %s\n", Update.errorString());
+                    Update.abort();
+                    http.end();
+                    free(buf);
+                    setStatusLed(false);
+                    reportTelemetry("OTA flash write error");
+                    return false;
+                }
+                written += (size_t)r;
+                lastByteMs = millis();
+            }
+        } else {
+            if (millis() - lastByteMs > 15000) {
+                Serial.println("[OTA] Stream stalled/timed out!");
+                Update.abort();
+                http.end();
+                free(buf);
+                setStatusLed(false);
+                reportTelemetry("OTA download timeout");
+                return false;
+            }
+            delay(2);
+        }
+    }
+    http.end();
+    free(buf);
+
+    if (!Update.end(true) || !Update.isFinished()) {
+        Serial.printf("[OTA] Verification failed (MD5/size mismatch): %s\n", Update.errorString());
+        setStatusLed(false);
+        reportTelemetry("OTA MD5 verify failed");
+        return false;
+    }
+
+    // Record completed flash attempt right before reboot to prevent boot-loops if binary version mismatched
+    prefs.putString("otaAttempt", attemptKey);
+
+    Serial.printf("[OTA] Successfully flashed %u bytes (v%s)! Rebooting now...\n",
+                  (unsigned)written, targetVer.c_str());
+    String doneMsg = "OTA v" + targetVer + " installed! Rebooting...";
+    reportTelemetry(doneMsg.c_str());
+    setStatusLed(false);
+    Serial.flush();
+    delay(300);
+    ESP.restart();
+    return true;
+}
+
+// -------------------- Apply Control State (Config + OTA + Commands + Image Trigger) --------------------
 void applyControlJson(JsonVariantConst ctrl) {
     if (ctrl.isNull() || !ctrl.is<JsonObjectConst>()) return;
 
@@ -736,6 +881,26 @@ void applyControlJson(JsonVariantConst ctrl) {
             if (!cfg.ledEnabled) digitalWrite(LED_BUILTIN, HIGH);
         }
         savePersistedConfig();
+    }
+
+    // Check Wireless OTA Firmware Update request (runs BEFORE 30s e-ink refreshes!)
+    JsonVariantConst ota = ctrl["ota"];
+    if (ota.is<JsonObjectConst>()) {
+        String targetVer = ota["version"] | "";
+        String otaUrl = ota["url"] | "";
+        String otaMd5 = ota["md5"] | "";
+        uint64_t otaNonce = ota["nonce"] | 0ULL;
+        bool forceReflash = ota["force"] | false;
+
+        if (targetVer.length() > 0 && otaUrl.length() > 0) {
+            String attemptKey = targetVer + ":" + String((unsigned long)(otaNonce & 0xFFFFFFFFULL));
+            String prevAttempt = prefs.isKey("otaAttempt") ? prefs.getString("otaAttempt", "") : String("");
+
+            if ((targetVer != FIRMWARE_VERSION || forceReflash) && attemptKey != prevAttempt) {
+                performHttpsOtaUpdate(targetVer, otaUrl, otaMd5, otaNonce);
+                return;
+            }
+        }
     }
 
     // One-shot remote commands (guarded by NVS-persisted commandNonce)
@@ -776,36 +941,40 @@ void applyControlJson(JsonVariantConst ctrl) {
 bool syncControlNodeOnce() {
     if (!ensureValidToken()) return false;
 
-    WiFiClientSecure client;
-    client.setInsecure();
-    HTTPClient http;
-    http.setFollowRedirects(HTTPC_FORCE_FOLLOW_REDIRECTS);
+    int code = 0;
+    String body;
+    {
+        // Scope WiFiClientSecure & HTTPClient so their stack/TLS memory is freed BEFORE applyControlJson() runs!
+        WiFiClientSecure client;
+        client.setInsecure();
+        HTTPClient http;
+        http.setFollowRedirects(HTTPC_FORCE_FOLLOW_REDIRECTS);
 
-    String url = cleanDbBaseUrl() + "/devices/" + FIREBASE_DEVICE_ID + "/control.json?auth=" + fbIdToken;
-    if (!http.begin(client, url)) return false;
+        String url = cleanDbBaseUrl() + "/devices/" + FIREBASE_DEVICE_ID + "/control.json?auth=" + fbIdToken;
+        if (!http.begin(client, url)) return false;
 
-    int code = http.GET();
-    String body = http.getString();
-    http.end();
-
-    if (code < 0) {
-        // Stale cached IP / routing glitch: invalidate fast Wi-Fi cache for clean recovery
-        rtcSession.wifiValid = false;
-        return false;
-    }
-
-    if (code == 401) {
-        Serial.println("[SYNC] Cached token rejected (401); refreshing token & retrying...");
-        fbIdToken = "";
-        rtcSession.idToken[0] = '\0';
-        if (!ensureValidToken()) return false;
-
-        if (!http.begin(client, cleanDbBaseUrl() + "/devices/" + FIREBASE_DEVICE_ID + "/control.json?auth=" + fbIdToken)) {
-            return false;
-        }
         code = http.GET();
         body = http.getString();
         http.end();
+
+        if (code < 0) {
+            rtcSession.wifiValid = false;
+            return false;
+        }
+
+        if (code == 401) {
+            Serial.println("[SYNC] Cached token rejected (401); refreshing token & retrying...");
+            fbIdToken = "";
+            rtcSession.idToken[0] = '\0';
+            if (!ensureValidToken()) return false;
+
+            if (!http.begin(client, cleanDbBaseUrl() + "/devices/" + FIREBASE_DEVICE_ID + "/control.json?auth=" + fbIdToken)) {
+                return false;
+            }
+            code = http.GET();
+            body = http.getString();
+            http.end();
+        }
     }
 
     if (code != 200 || body == "null") return (code == 200);

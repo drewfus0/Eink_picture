@@ -3,4 +3,5 @@ node_modules/
 .firebase/
 firmware/include/secrets.h
 web/firebase-config.local.js
+web/ota/*.bin
 *.log

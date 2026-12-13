@@ -165,6 +165,16 @@ Follow [**`FIREBASE_SETUP.md`**](./FIREBASE_SETUP.md) to:
   firebase deploy --only database,hosting
   ```
 
+### 4. Wireless OTA Firmware Updates (After First USB Flash)
+Once the OTA-capable firmware (`v1.1.0+`) is flashed via USB once, future firmware updates can be pushed wirelessly over HTTPS (even across **Battery Deep Sleep**—queued updates install automatically on the next check-in or `KEY1` button press):
+
+1. Build, MD5-sign, and publish the new binary to Firebase Static Hosting (`/ota/firmware.bin` + `/ota/manifest.json`):
+   ```powershell
+   .\deploy-ota.ps1 -Version "1.1.1"
+   ```
+2. Open the Web Studio as Admin → **4. EE02 Device Settings** → click **`Push OTA Update -> v1.1.1`**.
+   *(Uses ESP32 dual-partition `Update.h` with MD5 integrity verification, low-battery voltage guard `>= 3.45V`, and NVS anti-boot-loop protection.)*
+
 ---
 
 ## Firebase Realtime Database Schema

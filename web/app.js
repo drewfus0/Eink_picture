@@ -75,6 +75,9 @@ const el = {
   btnSaveConfig: document.getElementById("btnSaveConfig"),
   btnRemoteWhite: document.getElementById("btnRemoteWhite"),
   btnRemoteTest: document.getElementById("btnRemoteTest"),
+  lblDeviceFw: document.getElementById("lblDeviceFw"),
+  lblHostedFw: document.getElementById("lblHostedFw"),
+  btnTriggerOta: document.getElementById("btnTriggerOta"),
 
   onboardingBanner: document.getElementById("onboardingBanner"),
   onboardingTitle: document.getElementById("onboardingTitle"),
@@ -1039,6 +1042,7 @@ function applyRolePermissionsUi() {
   el.btnSaveConfig.disabled = !isAdmin;
   el.btnRemoteWhite.disabled = !isAdmin;
   el.btnRemoteTest.disabled = !isAdmin;
+  updateOtaPanelUi();
 
   // Onboarding banner for unapproved / pending visitors
   if (currentUserRole === "unapproved") {
@@ -1257,13 +1261,17 @@ function renderTelemetryStatusBar() {
 
   const bat = t.batteryV ? `${Number(t.batteryV).toFixed(2)}V` : "";
   const rssi = t.rssi ? `${t.rssi} dBm` : "";
-  const hwMeta = [bat, rssi].filter(Boolean).join(" ");
+  const fw = t.fwVersion ? `v${t.fwVersion}` : "";
+  const hwMeta = [fw, bat, rssi].filter(Boolean).join(" ");
   const statusStr = t.status || "Online";
   const isActivelyWorking =
+    statusStr.toLowerCase().includes("ota") ||
     statusStr.toLowerCase().includes("refresh") ||
     statusStr.toLowerCase().includes("download") ||
     statusStr.toLowerCase().includes("clearing") ||
     statusStr.toLowerCase().includes("drawing");
+
+  updateOtaPanelUi();
 
   // Backwards-compatible display if device hasn't been reflashed with server-timestamp telemetry yet
   if (!t.lastSeenAt) {
@@ -1965,7 +1973,96 @@ async function sendRemoteCommand(cmdName) {
 el.btnRemoteWhite.addEventListener("click", () => sendRemoteCommand("clear_white"));
 el.btnRemoteTest.addEventListener("click", () => sendRemoteCommand("test_pattern"));
 
+// -------------------- Wireless HTTPS Pull OTA Management (Admin Only) --------------------
+let hostedOtaManifest = null;
+
+async function fetchHostedOtaManifest() {
+  try {
+    const resp = await fetch(`./ota/manifest.json?t=${Date.now()}`, { cache: "no-store" });
+    if (!resp.ok) {
+      hostedOtaManifest = null;
+      updateOtaPanelUi();
+      return;
+    }
+    const data = await resp.json();
+    if (data && data.version && data.url) {
+      hostedOtaManifest = data;
+    }
+  } catch (_) {
+    hostedOtaManifest = null;
+  }
+  updateOtaPanelUi();
+}
+
+function updateOtaPanelUi() {
+  if (!el.lblDeviceFw) return;
+  const devVer = latestTelemetry?.fwVersion || null;
+  el.lblDeviceFw.textContent = devVer ? `v${devVer}` : (latestTelemetry ? "pre-OTA (USB flash once)" : "--");
+
+  if (!hostedOtaManifest) {
+    el.lblHostedFw.textContent = "none";
+    el.btnTriggerOta.disabled = true;
+    el.btnTriggerOta.className = "btn btn-ghost btn-sm";
+    el.btnTriggerOta.textContent = "Run deploy-ota.ps1 to stage OTA";
+    return;
+  }
+
+  const kb = hostedOtaManifest.size ? ` (${Math.round(hostedOtaManifest.size / 1024)} KB)` : "";
+  el.lblHostedFw.textContent = `v${hostedOtaManifest.version}${kb}`;
+
+  const isAdmin = currentUserRole === "admin";
+  el.btnTriggerOta.disabled = !isAdmin;
+
+  const isNewerOrDifferent = !devVer || devVer !== hostedOtaManifest.version;
+  if (isNewerOrDifferent) {
+    el.btnTriggerOta.className = "btn btn-primary btn-sm";
+    el.btnTriggerOta.textContent = `Push OTA Update -> v${hostedOtaManifest.version}`;
+  } else {
+    el.btnTriggerOta.className = "btn btn-ghost btn-sm";
+    el.btnTriggerOta.textContent = `Up to Date (Re-flash v${hostedOtaManifest.version})`;
+  }
+}
+
+el.btnTriggerOta.addEventListener("click", async () => {
+  if (!currentUser || !fbDb || currentUserRole !== "admin" || !hostedOtaManifest) return;
+
+  const devVer = latestTelemetry?.fwVersion || null;
+  const isSameVersion = devVer === hostedOtaManifest.version;
+  if (isSameVersion) {
+    const ok = confirm(`EE02 is already running v${devVer}. Force re-flash v${hostedOtaManifest.version} anyway?`);
+    if (!ok) return;
+  }
+
+  try {
+    const fullBinUrl = new URL(hostedOtaManifest.url, window.location.origin).href;
+    const { dbMod } = fbModules;
+    await dbMod.update(dbMod.ref(fbDb, `devices/${DEVICE_ID}/control`), {
+      ota: {
+        version: hostedOtaManifest.version,
+        url: fullBinUrl,
+        md5: hostedOtaManifest.md5 || "",
+        size: hostedOtaManifest.size || 0,
+        force: isSameVersion,
+        nonce: Date.now()
+      },
+      updatedAt: Date.now(),
+      updatedBy: currentUser.email
+    });
+
+    const isSleeping = (latestTelemetry?.mode || el.selSyncMode.value) === "deep_sleep";
+    showToast(
+      isSleeping
+        ? `Queued OTA v${hostedOtaManifest.version}! EE02 will flash automatically on its next wake-up (or press KEY1).`
+        : `Triggered OTA v${hostedOtaManifest.version}! Watch the top status bar (~6-10s to flash & reboot).`,
+      5500
+    );
+  } catch (err) {
+    showToast(`Failed to trigger OTA: ${err.message}`);
+  }
+});
+
 // -------------------- Boot Studio --------------------
 sourceImage = buildSampleSceneCanvas();
 runDitherNow();
 initFirebaseIfConfigured();
+fetchHostedOtaManifest();
