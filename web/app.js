@@ -1567,6 +1567,60 @@ async function deleteRecentItem(imageId) {
   }
 }
 
+// Re-pack an existing 960,000-byte 4bpp Seeed_GFX buffer from one physical ribbon mount to another
+function reorientPacked4BppBuffer(srcPacked, fromMount, toMount) {
+  if (fromMount === toMount) return srcPacked;
+
+  const NATIVE_W = 1200;
+  const NATIVE_H = 1600;
+  const fromLand = fromMount === "landscape_left" || fromMount === "landscape_right";
+  const srcW = fromLand ? 1600 : 1200;
+  const srcH = fromLand ? 1200 : 1600;
+
+  const toLand = toMount === "landscape_left" || toMount === "landscape_right";
+  const dstW = toLand ? 1600 : 1200;
+  const dstH = toLand ? 1200 : 1600;
+
+  const dstPacked = new Uint8Array((NATIVE_W * NATIVE_H) / 2);
+  dstPacked.fill(0x00); // Default TFT_WHITE (0x0)
+
+  const offX = Math.floor((dstW - srcW) / 2);
+  const offY = Math.floor((dstH - srcH) / 2);
+
+  for (let sy = 0; sy < srcH; sy++) {
+    const dy = sy + offY;
+    if (dy < 0 || dy >= dstH) continue;
+
+    for (let sx = 0; sx < srcW; sx++) {
+      const dx = sx + offX;
+      if (dx < 0 || dx >= dstW) continue;
+
+      let sbx, sby;
+      if (fromMount === "landscape_left") { sbx = sy; sby = 1599 - sx; }
+      else if (fromMount === "landscape_right") { sbx = 1199 - sy; sby = sx; }
+      else if (fromMount === "portrait_bottom") { sbx = 1199 - sx; sby = 1599 - sy; }
+      else { sbx = sx; sby = sy; }
+
+      const sByte = srcPacked[(sby * NATIVE_W + sbx) >> 1];
+      const nibble = (sbx & 1) === 0 ? (sByte >> 4) & 0x0F : sByte & 0x0F;
+
+      let dbx, dby;
+      if (toMount === "landscape_left") { dbx = dy; dby = 1599 - dx; }
+      else if (toMount === "landscape_right") { dbx = 1199 - dy; dby = dx; }
+      else if (toMount === "portrait_bottom") { dbx = 1199 - dx; dby = 1599 - dy; }
+      else { dbx = dx; dby = dy; }
+
+      const dIdx = (dby * NATIVE_W + dbx) >> 1;
+      if ((dbx & 1) === 0) {
+        dstPacked[dIdx] = (nibble << 4) | (dstPacked[dIdx] & 0x0F);
+      } else {
+        dstPacked[dIdx] = (dstPacked[dIdx] & 0xF0) | nibble;
+      }
+    }
+  }
+  return dstPacked;
+}
+
 async function pushSavedLibraryItemToFrame(item) {
   const { dbMod } = fbModules;
   try {
@@ -1576,16 +1630,31 @@ async function pushSavedLibraryItemToFrame(item) {
       return;
     }
 
+    const storedMount = blobObj.mount || item.mount || "landscape_left";
+    const targetMount = el.selMount.value || storedMount;
+
+    let outB64 = blobObj.zlibB64;
+    let outCompressedBytes = item.compressedBytes || Math.round((blobObj.zlibB64.length * 3) / 4);
+
+    // Automatically re-orient saved frame if physical frame ribbon mount changed since upload!
+    if (storedMount !== targetMount) {
+      const srcPacked = await zlibDecompressBytes(base64ToUint8(blobObj.zlibB64));
+      const repacked = reorientPacked4BppBuffer(srcPacked, storedMount, targetMount);
+      const recompressed = await zlibCompressBytes(repacked);
+      outB64 = uint8ToBase64(recompressed);
+      outCompressedBytes = recompressed.length;
+    }
+
     // Unique trigger ID `${baseId}__r${timestamp}` ensures ESP32 always refreshes even if re-sending the same favorite!
     const triggerImageId = `${item.imageId}__r${Date.now()}`;
 
     await dbMod.set(dbMod.ref(fbDb, "images/current"), {
       imageId: triggerImageId,
       algo: blobObj.algo || item.algo || "saved",
-      mount: blobObj.mount || item.mount || "landscape_left",
+      mount: targetMount,
       rawBytes: 960000,
-      compressedBytes: item.compressedBytes || Math.round((blobObj.zlibB64.length * 3) / 4),
-      zlibB64: blobObj.zlibB64,
+      compressedBytes: outCompressedBytes,
+      zlibB64: outB64,
       updatedAt: Date.now(),
       updatedBy: currentUser.email
     });

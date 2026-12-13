@@ -74,12 +74,12 @@ function rgbToOklab(r, g, b) {
   ];
 }
 
-// 32x32x32 3D LUT cache for ultra-fast nearest-color and pair-mixing lookups
+// 64x64x64 3D LUT cache (262,144 entries, 6-bit per channel) for high-precision perceptual color lookups
 let cachedLutKey = "";
-let nearestLut = null;      // Uint8Array(32768) -> palette index 0..5
-let pairMixLutA = null;     // Uint8Array(32768) -> color A (0..5)
-let pairMixLutB = null;     // Uint8Array(32768) -> color B (0..5)
-let pairMixLutRatio = null; // Uint8Array(32768) -> ratio 0..4 (0%, 25%, 50%, 75%, 100% of B)
+let nearestLut = null;      // Uint8Array(262144) -> palette index 0..5
+let pairMixLutA = null;     // Uint8Array(262144) -> color A (0..5)
+let pairMixLutB = null;     // Uint8Array(262144) -> color B (0..5)
+let pairMixLutRatio = null; // Uint8Array(262144) -> ratio 0..3 (0%, 25%, 50%, 75% of B)
 
 function ensureColorLuts(paletteMode, distanceMode) {
   const key = `${paletteMode}:${distanceMode}`;
@@ -128,10 +128,11 @@ function ensureColorLuts(paletteMode, distanceMode) {
     }
   }
 
-  nearestLut = new Uint8Array(32768);
-  pairMixLutA = new Uint8Array(32768);
-  pairMixLutB = new Uint8Array(32768);
-  pairMixLutRatio = new Uint8Array(32768);
+  const LUT_TOTAL = 64 * 64 * 64;
+  nearestLut = new Uint8Array(LUT_TOTAL);
+  pairMixLutA = new Uint8Array(LUT_TOTAL);
+  pairMixLutB = new Uint8Array(LUT_TOTAL);
+  pairMixLutRatio = new Uint8Array(LUT_TOTAL);
 
   const distFn = (r, g, b, lab, targetRgb, targetLab) => {
     if (distanceMode === "oklab") {
@@ -154,12 +155,12 @@ function ensureColorLuts(paletteMode, distanceMode) {
   };
 
   let idx = 0;
-  for (let ri = 0; ri < 32; ri++) {
-    const r = (ri << 3) | (ri >> 2);
-    for (let gi = 0; gi < 32; gi++) {
-      const g = (gi << 3) | (gi >> 2);
-      for (let bi = 0; bi < 32; bi++) {
-        const b = (bi << 3) | (bi >> 2);
+  for (let ri = 0; ri < 64; ri++) {
+    const r = (ri << 2) | (ri >> 4);
+    for (let gi = 0; gi < 64; gi++) {
+      const g = (gi << 2) | (gi >> 4);
+      for (let bi = 0; bi < 64; bi++) {
+        const b = (bi << 2) | (bi >> 4);
         const lab = distanceMode === "oklab" ? rgbToOklab(r, g, b) : null;
 
         // 1. Single closest color
@@ -289,15 +290,6 @@ function runErrorDiffusion(rgbBuf, w, h, pal, kernelType, strength) {
   let err2 = new Float32Array(rowLen);
 
   for (let y = 0; y < h; y++) {
-    err1.fill(0); // Wait: err1 holds row+1 from previous step, so shift first below!
-    // Actually shift at end of row! Let's not zero err1 here.
-    break;
-  }
-  err0.fill(0);
-  err1.fill(0);
-  err2.fill(0);
-
-  for (let y = 0; y < h; y++) {
     const serpentine = (y & 1) === 1;
     const xStart = serpentine ? w - 1 : 0;
     const xEnd = serpentine ? -1 : w;
@@ -311,7 +303,7 @@ function runErrorDiffusion(rgbBuf, w, h, pal, kernelType, strength) {
       const g = clampByte(Math.round(rgbBuf[pOff + 1] + err0[eOff + 1]));
       const b = clampByte(Math.round(rgbBuf[pOff + 2] + err0[eOff + 2]));
 
-      const lutIdx = ((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3);
+      const lutIdx = ((r >> 2) << 12) | ((g >> 2) << 6) | (b >> 2);
       const cIdx = nearestLut[lutIdx];
       indices[y * w + x] = cIdx;
 
@@ -354,11 +346,6 @@ function runErrorDiffusion(rgbBuf, w, h, pal, kernelType, strength) {
         err2[eOff]      += er * k4; err2[eOff + 1]      += eg * k4; err2[eOff + 2]      += eb * k4;
         err2[eOff + d1] += er * k2; err2[eOff + d1 + 1] += eg * k2; err2[eOff + d1 + 2] += eb * k2;
         err2[eOff + d2] += er * k1; err2[eOff + d2 + 1] += eg * k1; err2[eOff + d2 + 2] += eb * k1;
-      } else if (kernelType === "sierra_lite") {
-        // [2 / 1, 1] / 4
-        err0[eOff + d1] += er * 0.50; err0[eOff + d1 + 1] += eg * 0.50; err0[eOff + d1 + 2] += eb * 0.50;
-        err1[eOff - d1] += er * 0.25; err1[eOff - d1 + 1] += eg * 0.25; err1[eOff - d1 + 2] += eb * 0.25;
-        err1[eOff]      += er * 0.25; err1[eOff + 1]      += eg * 0.25; err1[eOff + 2]      += eb * 0.25;
       }
     }
 
@@ -384,7 +371,7 @@ function runBayer8x8(rgbBuf, w, h, spread) {
       const r = clampByte(Math.round(rgbBuf[pOff] + t));
       const g = clampByte(Math.round(rgbBuf[pOff + 1] + t));
       const b = clampByte(Math.round(rgbBuf[pOff + 2] + t));
-      const lutIdx = ((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3);
+      const lutIdx = ((r >> 2) << 12) | ((g >> 2) << 6) | (b >> 2);
       indices[rowOff + x] = nearestLut[lutIdx];
     }
   }
@@ -401,7 +388,7 @@ function runOpticalPairDither(rgbBuf, w, h, useBlueNoise = false) {
       const r = rgbBuf[pOff];
       const g = rgbBuf[pOff + 1];
       const b = rgbBuf[pOff + 2];
-      const lutIdx = ((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3);
+      const lutIdx = ((r >> 2) << 12) | ((g >> 2) << 6) | (b >> 2);
 
       const colA = pairMixLutA[lutIdx];
       const colB = pairMixLutB[lutIdx];
