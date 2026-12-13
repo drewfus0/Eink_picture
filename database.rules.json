@@ -1,0 +1,65 @@
+{
+  "rules": {
+    "users": {
+      ".read": "auth != null && auth.token.email == 'drewfus.d@gmail.com'",
+      "$uid": {
+        ".read": "auth != null && (auth.uid === $uid || auth.token.email == 'drewfus.d@gmail.com')",
+        ".write": "auth != null && auth.token.email == 'drewfus.d@gmail.com'"
+      }
+    },
+    "access_requests": {
+      ".read": "auth != null && auth.token.email == 'drewfus.d@gmail.com'",
+      "$uid": {
+        ".read": "auth != null && (auth.uid === $uid || auth.token.email == 'drewfus.d@gmail.com')",
+        ".write": "auth != null && (auth.token.email == 'drewfus.d@gmail.com' || (auth.uid === $uid && (!newData.exists() || newData.child('email').val() === auth.token.email)))"
+      }
+    },
+    "images": {
+      "current": {
+        ".read": "auth != null && (auth.token.email == 'drewfus.d@gmail.com' || auth.token.email == 'ee02@eink.local' || root.child('users').child(auth.uid).child('role').val() == 'guest')",
+        ".write": "auth != null && (auth.token.email == 'drewfus.d@gmail.com' || root.child('users').child(auth.uid).child('role').val() == 'guest')"
+      }
+    },
+    "image_blobs": {
+      ".read": "auth != null && (auth.token.email == 'drewfus.d@gmail.com' || root.child('users').child(auth.uid).child('role').val() == 'guest')",
+      "$imageId": {
+        ".write": "auth != null && (auth.token.email == 'drewfus.d@gmail.com' || (root.child('users').child(auth.uid).child('role').val() == 'guest' && (newData.exists() || !root.child('gallery/favorites').child($imageId).exists())))"
+      }
+    },
+    "gallery": {
+      "recent": {
+        ".read": "auth != null && (auth.token.email == 'drewfus.d@gmail.com' || root.child('users').child(auth.uid).child('role').val() == 'guest')",
+        "$imageId": {
+          ".write": "auth != null && (auth.token.email == 'drewfus.d@gmail.com' || root.child('users').child(auth.uid).child('role').val() == 'guest')"
+        }
+      },
+      "favorites": {
+        ".read": "auth != null && (auth.token.email == 'drewfus.d@gmail.com' || root.child('users').child(auth.uid).child('role').val() == 'guest')",
+        "$imageId": {
+          ".write": "auth != null && (auth.token.email == 'drewfus.d@gmail.com' || (root.child('users').child(auth.uid).child('role').val() == 'guest' && (newData.exists() || data.child('favoritedBy').val() === auth.token.email)))"
+        }
+      }
+    },
+    "devices": {
+      "$deviceId": {
+        "telemetry": {
+          ".read": "auth != null && (auth.token.email == 'drewfus.d@gmail.com' || auth.token.email == 'ee02@eink.local' || root.child('users').child(auth.uid).child('role').val() == 'guest')",
+          ".write": "auth != null && (auth.token.email == 'ee02@eink.local' || auth.token.email == 'drewfus.d@gmail.com')"
+        },
+        "control": {
+          ".read": "auth != null && (auth.token.email == 'drewfus.d@gmail.com' || auth.token.email == 'ee02@eink.local' || root.child('users').child(auth.uid).child('role').val() == 'guest')",
+          ".write": "auth != null && auth.token.email == 'drewfus.d@gmail.com'",
+          "imageId": {
+            ".write": "auth != null && root.child('users').child(auth.uid).child('role').val() == 'guest'"
+          },
+          "updatedAt": {
+            ".write": "auth != null && root.child('users').child(auth.uid).child('role').val() == 'guest'"
+          },
+          "updatedBy": {
+            ".write": "auth != null && root.child('users').child(auth.uid).child('role').val() == 'guest' && newData.val() === auth.token.email"
+          }
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,6 @@
+.pio/
+node_modules/
+.firebase/
+firmware/include/secrets.h
+web/firebase-config.local.js
+*.log

@@ -1,0 +1,362 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Spectra 6 Studio — 13.3" E-Ink Dithering & Frame Control</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-dot"></span>
+      <div>
+        <h1>Spectra 6 Studio</h1>
+        <p class="subtitle">XIAO EE02 • 13.3" 1600×1200 6-Color Workbench</p>
+      </div>
+    </div>
+
+    <div class="telemetry-bar" id="telemetryBar" title="Live telemetry from EE02 over Firebase RTDB">
+      <span class="status-dot offline" id="deviceDot"></span>
+      <span id="deviceStateText">Firebase not configured (Local Studio Mode)</span>
+    </div>
+
+    <div class="topbar-actions">
+      <button id="btnManageUsers" class="btn btn-outline hidden" title="Approve or revoke guest users">
+        Users <span id="pendingCountBadge" class="count-pill hidden">0</span>
+      </button>
+      <button id="btnDownloadPng" class="btn btn-ghost" title="Save selected dithered preview as lossless PNG">
+        Download PNG
+      </button>
+      <button id="btnSendFrame" class="btn btn-primary" disabled title="Sign in with Google to push to EE02">
+        Send Selected to E-Ink
+      </button>
+      <div id="authArea" class="auth-area">
+        <button id="btnGoogleSignIn" class="btn btn-outline">Sign in with Google</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <!-- Left Controls Sidebar -->
+    <aside class="sidebar">
+      <!-- Upload / Source -->
+      <section class="panel">
+        <div class="panel-header">
+          <h2>1. Source Image</h2>
+          <button id="btnSampleScene" class="btn-link">Load Test Scene</button>
+        </div>
+        <label class="dropzone" id="dropzone">
+          <input type="file" id="fileInput" accept="image/*" hidden />
+          <div class="dropzone-text">
+            <strong>Drop photo, click to browse, or Ctrl+V</strong>
+            <span>Auto-scaled to 1600×1200 / 1200×1600</span>
+          </div>
+        </label>
+
+        <div class="control-row two-col">
+          <label>
+            Canvas Aspect
+            <select id="selAspect">
+              <option value="landscape" selected>Landscape (1600×1200)</option>
+              <option value="portrait">Portrait (1200×1600)</option>
+            </select>
+          </label>
+          <label>
+            Fit / Framing
+            <select id="selFit">
+              <option value="contain" selected>Fit Whole Image</option>
+              <option value="cover">Fill / Crop</option>
+            </select>
+          </label>
+        </div>
+
+        <div class="control-row two-col">
+          <label>
+            Background / Mat Color
+            <select id="selBgColor">
+              <option value="#ffffff" selected>Paper White</option>
+              <option value="#000000">Deep Black</option>
+              <option value="auto">Auto-Sample Corner</option>
+              <option value="#EFDE44">Spectra Yellow</option>
+              <option value="#B21318">Spectra Red</option>
+              <option value="#2157BA">Spectra Blue</option>
+              <option value="#125F20">Spectra Green</option>
+            </select>
+          </label>
+          <div class="rotate-wrap">
+            <span>Fake Checkerboard / BG</span>
+            <label class="checkbox-row" style="padding-top:5px">
+              <input type="checkbox" id="chkStripChecker" />
+              <span>Remove outer BG</span>
+            </label>
+          </div>
+        </div>
+
+        <div class="control-row two-col">
+          <label>
+            Zoom (<span id="valZoom">100%</span>)
+            <input type="range" id="rngZoom" min="100" max="250" value="100" />
+          </label>
+          <div class="rotate-wrap">
+            <span>Rotate Source</span>
+            <button id="btnRotateSrc" class="btn btn-ghost btn-sm">Rotate 90° ↻</button>
+          </div>
+        </div>
+        <div class="control-row two-col">
+          <label>
+            Pan X (<span id="valPanX">0%</span>)
+            <input type="range" id="rngPanX" min="-100" max="100" value="0" />
+          </label>
+          <label>
+            Pan Y (<span id="valPanY">0%</span>)
+            <input type="range" id="rngPanY" min="-100" max="100" value="0" />
+          </label>
+        </div>
+      </section>
+
+      <!-- Spectra 6 Color & Dither Engine -->
+      <section class="panel">
+        <div class="panel-header">
+          <h2>2. Spectra 6 Color Engine</h2>
+        </div>
+
+        <label class="control-stack">
+          Palette Calibration
+          <select id="selPaletteMode">
+            <option value="calibrated" selected>Calibrated Spectra 6 Ink (Recommended)</option>
+            <option value="raw">Pure Uncalibrated RGB (Naive)</option>
+          </select>
+        </label>
+
+        <label class="control-stack">
+          Color Distance Space
+          <select id="selDistanceMode">
+            <option value="oklab" selected>Oklab Perceptual (Best Skin &amp; Skies)</option>
+            <option value="redmean">Redmean Weighted sRGB</option>
+            <option value="rgb">Linear Euclidean RGB</option>
+          </select>
+        </label>
+
+        <label class="control-stack">
+          Browser Preview Simulation
+          <select id="selPreviewMode">
+            <option value="paper" selected>Realistic Matte E-Ink Paper</option>
+            <option value="digital">Vivid Raw Digital Swatches</option>
+          </select>
+        </label>
+
+        <label class="control-stack">
+          Dither Strength / Bleed (<span id="valStrength">90%</span>)
+          <input type="range" id="rngStrength" min="40" max="100" value="90" />
+        </label>
+      </section>
+
+      <!-- Pre-Dither Image Tuning -->
+      <section class="panel">
+        <div class="panel-header">
+          <h2>3. Pre-Dither Tuning</h2>
+          <button id="btnResetTuning" class="btn-link">Reset</button>
+        </div>
+
+        <label class="slider-row">
+          <span>Saturation <em>(Spectra sweet spot: ~125–145%)</em></span>
+          <strong id="valSat">128%</strong>
+          <input type="range" id="rngSat" min="0" max="220" value="128" />
+        </label>
+
+        <label class="slider-row">
+          <span>Contrast</span>
+          <strong id="valContrast">+6</strong>
+          <input type="range" id="rngContrast" min="-40" max="50" value="6" />
+        </label>
+
+        <label class="slider-row">
+          <span>Brightness</span>
+          <strong id="valBright">0</strong>
+          <input type="range" id="rngBright" min="-40" max="40" value="0" />
+        </label>
+
+        <label class="slider-row">
+          <span>Gamma</span>
+          <strong id="valGamma">1.00</strong>
+          <input type="range" id="rngGamma" min="60" max="160" value="100" />
+        </label>
+
+        <label class="slider-row">
+          <span>Warmth</span>
+          <strong id="valWarmth">0</strong>
+          <input type="range" id="rngWarmth" min="-35" max="35" value="0" />
+        </label>
+
+        <label class="slider-row">
+          <span>Edge Sharpen</span>
+          <strong id="valSharpen">15%</strong>
+          <input type="range" id="rngSharpen" min="0" max="100" value="15" />
+        </label>
+      </section>
+
+      <!-- EE02 Device Settings (Admin Only) -->
+      <section class="panel hidden" id="deviceConfigPanel">
+        <div class="panel-header">
+          <h2>4. EE02 Device Settings</h2>
+          <span class="role-chip admin">Admin</span>
+        </div>
+
+        <label class="control-stack">
+          Physical Frame Ribbon Position
+          <select id="selMount">
+            <option value="landscape_left" selected>Landscape — Ribbon on Left</option>
+            <option value="landscape_right">Landscape — Ribbon on Right</option>
+            <option value="portrait_bottom">Portrait — Ribbon on Bottom</option>
+            <option value="portrait_top">Portrait — Ribbon on Top</option>
+          </select>
+        </label>
+
+        <div class="control-row two-col">
+          <label>
+            Device Listen Mode
+            <select id="selSyncMode">
+              <option value="realtime" selected>Realtime SSE (Instant)</option>
+              <option value="interval">Interval Poll</option>
+            </select>
+          </label>
+          <label>
+            Poll Every (sec)
+            <input type="number" id="numPollSec" min="30" max="86400" value="900" />
+          </label>
+        </div>
+
+        <label class="checkbox-row">
+          <input type="checkbox" id="chkLed" checked />
+          <span>Blink XIAO LED during screen refresh</span>
+        </label>
+
+        <div class="device-btn-grid">
+          <button id="btnSaveConfig" class="btn btn-outline btn-sm" disabled>Save Config</button>
+          <button id="btnRemoteWhite" class="btn btn-ghost btn-sm" disabled>Clear White</button>
+          <button id="btnRemoteTest" class="btn btn-ghost btn-sm" disabled>Test Pattern</button>
+        </div>
+      </section>
+    </aside>
+
+    <!-- Right Comparison Grid -->
+    <section class="stage">
+      <!-- Guest Onboarding Banner (shown only to signed-in unapproved visitors) -->
+      <div id="onboardingBanner" class="onboarding-banner hidden">
+        <div class="onboarding-info">
+          <strong id="onboardingTitle">Want to send images to this E-Ink Frame?</strong>
+          <span id="onboardingDesc">You can test all dithering tools right now. Request guest access to push artwork directly to the display.</span>
+        </div>
+        <div id="onboardingControls" class="onboarding-controls">
+          <input type="text" id="inpRequestNote" maxlength="80" placeholder="Optional note (e.g. Hey, it's Sam!)" />
+          <button id="btnRequestAccess" class="btn btn-primary btn-sm">Request Access</button>
+        </div>
+      </div>
+
+      <div class="stage-tabs-bar">
+        <div class="view-tabs">
+          <button id="tabWorkbench" class="view-tab active" type="button">
+            Dither Studio
+          </button>
+          <button id="tabLibrary" class="view-tab" type="button">
+            Saved Library
+            <span id="libCountPill" class="tab-pill">0</span>
+          </button>
+        </div>
+
+        <div id="workbenchBarRight" class="stage-bar-right">
+          <span id="perfBadge" class="badge">Rendering...</span>
+          <span class="stage-hint">Click card to select • Double-click for 1:1 pixels</span>
+        </div>
+      </div>
+
+      <!-- View 1: 6-Algorithm Dither Comparison Grid -->
+      <div id="workbenchView">
+        <div id="algoGrid" class="algo-grid">
+          <!-- Populated dynamically with the 6 algorithm cards -->
+        </div>
+      </div>
+
+      <!-- View 2: In-Page Saved Frame Library (Favorites + Last 10 Sent) -->
+      <div id="libraryView" class="library-view hidden">
+        <div class="library-note">
+          Only the compact 4-bit zlib device payload (~150–250 KB) is stored in Firebase—previews below are unpacked directly from the exact bytes sent to the E-Ink panel.
+        </div>
+
+        <div class="library-section">
+          <div class="library-section-header">
+            <h3>★ Permanent Favorites <span id="favSectionCount" class="badge">0</span></h3>
+            <span class="subtitle">Kept permanently until removed</span>
+          </div>
+          <div id="favoritesGrid" class="library-grid">
+            <p class="empty-note">No favorites starred yet. Star any frame from Recent History below to keep it permanently!</p>
+          </div>
+        </div>
+
+        <div class="library-section">
+          <div class="library-section-header">
+            <h3>Recent History (Last 10 Sent) <span id="recentSectionCount" class="badge">0 / 10</span></h3>
+            <span class="subtitle">Oldest un-starred items beyond 10 are pruned automatically</span>
+          </div>
+          <div id="recentGrid" class="library-grid">
+            <p class="empty-note">Sign in with Google to view and manage sent frames.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- 1:1 Full-Resolution Pixel Inspector Modal -->
+  <div id="inspectorModal" class="modal hidden">
+    <div class="modal-backdrop" id="modalBackdrop"></div>
+    <div class="modal-content">
+      <div class="modal-header">
+        <div>
+          <h3 id="modalTitle">Algorithm Preview</h3>
+          <span id="modalSubtitle" class="subtitle">1600×1200</span>
+        </div>
+        <div class="modal-controls">
+          <button id="btnToggleZoom1to1" class="btn btn-outline btn-sm">Toggle Fit / 1:1 Actual Pixels</button>
+          <button id="btnCloseModal" class="btn btn-ghost btn-sm">Close ✕</button>
+        </div>
+      </div>
+      <div class="modal-canvas-wrap" id="modalCanvasWrap">
+        <canvas id="modalCanvas"></canvas>
+      </div>
+    </div>
+  </div>
+
+  <!-- Admin User Onboarding & Access Modal -->
+  <div id="usersModal" class="modal hidden">
+    <div class="modal-backdrop" id="usersModalBackdrop"></div>
+    <div class="modal-content modal-narrow">
+      <div class="modal-header">
+        <div>
+          <h3>Manage Frame Users</h3>
+          <span class="subtitle">Approve guests to let them push images (device settings remain Admin-only)</span>
+        </div>
+        <button id="btnCloseUsersModal" class="btn btn-ghost btn-sm">Close ✕</button>
+      </div>
+      <div class="users-modal-body">
+        <div class="users-section">
+          <h4>Pending Access Requests</h4>
+          <div id="pendingUsersList" class="users-list">
+            <p class="empty-note">No pending requests.</p>
+          </div>
+        </div>
+        <div class="users-section">
+          <h4>Approved Guests</h4>
+          <div id="approvedUsersList" class="users-list">
+            <p class="empty-note">No guests approved yet.</p>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>
