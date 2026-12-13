@@ -172,10 +172,12 @@ Follow [**`FIREBASE_SETUP.md`**](./FIREBASE_SETUP.md) to:
 ```text
 /users/{uid}                  # Approved Guest accounts ({ email, displayName, role: "guest", approvedAt })
 /access_requests/{uid}        # Pending Guest access requests ({ email, displayName, note, requestedAt })
-/images/current               # Active compressed 4bpp frame read by EE02 ({ imageId, algo, mount, zlibB64 })
-/image_blobs/{imageId}        # Deduplicated compressed 4bpp payloads shared by Recent & Favorites
-/gallery/recent/{imageId}     # Rolling metadata index of the last 10 sent frames
-/gallery/favorites/{imageId}  # Permanent starred frames metadata index
+/image_blobs/{imageId}        # Single source of truth for each image:
+                              #   ├── meta: { imageId, label, algo, mount, rawBytes, compressedBytes, createdAt, createdBy }
+                              #   └── zlibB64: "<deflate-compressed 4bpp Spectra 6 payload>"
+/images/current               # Lightweight active link ({ imageId, setAt, setBy })
+/gallery/recent/{imageId}     # Rolling last-10 link list ({ imageId, sentAt, sentBy })
+/gallery/favorites/{imageId}  # Permanent favorites link list ({ imageId, favoritedAt, favoritedBy })
 /devices/ee02/control         # ~300B SSE trigger node ({ imageId, command, commandNonce, config })
-/devices/ee02/telemetry       # Live EE02 status ({ status, batteryV, rssi, freePsramKb, activeImageId, uptimeSec })
+/devices/ee02/telemetry       # Live EE02 status ({ status, lastSeenAt, mode, pollIntervalSec, batteryV, rssi, activeImageId })
 ```

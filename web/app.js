@@ -108,6 +108,7 @@ const el = {
   btnSendFrame: document.getElementById("btnSendFrame"),
   authArea: document.getElementById("authArea"),
   btnGoogleSignIn: document.getElementById("btnGoogleSignIn"),
+  telemetryBar: document.getElementById("telemetryBar"),
   deviceDot: document.getElementById("deviceDot"),
   deviceStateText: document.getElementById("deviceStateText"),
 
@@ -868,11 +869,16 @@ async function getCachedOrRemoteBlob(imageId) {
 
   if (!fbDb || !fbModules) return null;
   const { dbMod } = fbModules;
-  const snap = await dbMod.get(dbMod.ref(fbDb, `image_blobs/${imageId}`));
-  const val = snap.val();
-  if (val && val.zlibB64) {
-    await saveBlobToLocalCache(imageId, val);
-    return val;
+  const [zSnap, mSnap] = await Promise.all([
+    dbMod.get(dbMod.ref(fbDb, `image_blobs/${imageId}/zlibB64`)),
+    dbMod.get(dbMod.ref(fbDb, `image_blobs/${imageId}/meta`))
+  ]);
+  const zlibB64 = zSnap.val();
+  const meta = mSnap.val() || {};
+  if (zlibB64 && typeof zlibB64 === "string") {
+    const obj = { zlibB64, mount: meta.mount || "landscape_left", algo: meta.algo || "atkinson" };
+    await saveBlobToLocalCache(imageId, obj);
+    return obj;
   }
   return null;
 }
@@ -1223,18 +1229,115 @@ async function revokeGuestUser(uid, email) {
   }
 }
 
+let latestTelemetry = null;
+let serverTimeOffsetMs = 0;
+let telemetryTickerId = null;
+
+function formatDurationShort(totalSec) {
+  const s = Math.max(0, Math.floor(totalSec));
+  if (s < 60) return `${s}s`;
+  if (s < 3600) {
+    const m = Math.floor(s / 60);
+    const rem = s % 60;
+    return `${m}m ${String(rem).padStart(2, "0")}s`;
+  }
+  if (s < 86400) {
+    const h = Math.floor(s / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    return `${h}h ${m}m`;
+  }
+  const d = Math.floor(s / 86400);
+  const h = Math.floor((s % 86400) / 3600);
+  return `${d}d ${h}h`;
+}
+
+function renderTelemetryStatusBar() {
+  const t = latestTelemetry;
+  if (!t) return;
+
+  const bat = t.batteryV ? `${Number(t.batteryV).toFixed(2)}V` : "";
+  const rssi = t.rssi ? `${t.rssi} dBm` : "";
+  const hwMeta = [bat, rssi].filter(Boolean).join(" ");
+  const statusStr = t.status || "Online";
+  const isActivelyWorking =
+    statusStr.toLowerCase().includes("refresh") ||
+    statusStr.toLowerCase().includes("download") ||
+    statusStr.toLowerCase().includes("clearing") ||
+    statusStr.toLowerCase().includes("drawing");
+
+  // Backwards-compatible display if device hasn't been reflashed with server-timestamp telemetry yet
+  if (!t.lastSeenAt) {
+    el.telemetryBar.classList.remove("missed");
+    el.deviceDot.className = "status-dot " + (isActivelyWorking ? "busy" : "online");
+    el.deviceStateText.textContent = `EE02: ${statusStr}${hwMeta ? ` • ${hwMeta}` : ""}`;
+    return;
+  }
+
+  const nowMs = Date.now() + serverTimeOffsetMs;
+  const elapsedSec = Math.max(0, Math.floor((nowMs - Number(t.lastSeenAt)) / 1000));
+  const seenText = elapsedSec < 3 ? "just now" : `${formatDurationShort(elapsedSec)} ago`;
+
+  const devMode = t.mode || el.selSyncMode.value || "realtime";
+  // Realtime SSE mode sends a heartbeat every 120s; interval / deep_sleep checks every pollIntervalSec
+  const expectedSec =
+    devMode === "realtime"
+      ? 120
+      : Math.max(30, Number(t.pollIntervalSec) || Number(el.numPollSec.value) || 900);
+
+  // Grace buffer covers Wi-Fi reconnect + up to ~35s full e-ink refresh cycle before declaring a missed check-in
+  const graceSec = 60;
+
+  if (isActivelyWorking && elapsedSec <= graceSec) {
+    el.telemetryBar.classList.remove("missed");
+    el.deviceDot.className = "status-dot busy";
+    el.deviceStateText.textContent = `EE02: ${statusStr} • Seen ${seenText}${hwMeta ? ` • ${hwMeta}` : ""}`;
+    return;
+  }
+
+  if (elapsedSec <= expectedSec) {
+    const nextInSec = expectedSec - elapsedSec;
+    const nextLabel = devMode === "realtime" ? "Next heartbeat" : "Next check-in";
+    el.telemetryBar.classList.remove("missed");
+    el.deviceDot.className = "status-dot online";
+    el.deviceStateText.textContent =
+      `EE02: ${statusStr} • Seen ${seenText} • ${nextLabel} in ${formatDurationShort(nextInSec)}${hwMeta ? ` • ${hwMeta}` : ""}`;
+  } else if (elapsedSec <= expectedSec + graceSec) {
+    el.telemetryBar.classList.remove("missed");
+    el.deviceDot.className = "status-dot busy";
+    el.deviceStateText.textContent =
+      `EE02: Check-in due now... • Last seen ${seenText}${hwMeta ? ` • ${hwMeta}` : ""}`;
+  } else {
+    const overdueSec = elapsedSec - expectedSec;
+    el.telemetryBar.classList.add("missed");
+    el.deviceDot.className = "status-dot missed";
+    el.deviceStateText.textContent =
+      `EE02: Missed check-in (overdue by ${formatDurationShort(overdueSec)}) • Last seen ${seenText}${bat ? ` • ${bat}` : ""}`;
+  }
+}
+
 function subscribeDeviceTelemetry() {
   const { dbMod } = fbModules;
+
+  // Sync local clock skew against Firebase server time so countdowns are accurate across any device clock
+  dbMod.onValue(dbMod.ref(fbDb, ".info/serverTimeOffset"), (snap) => {
+    serverTimeOffsetMs = Number(snap.val()) || 0;
+    renderTelemetryStatusBar();
+  });
+
   const telRef = dbMod.ref(fbDb, `devices/${DEVICE_ID}/telemetry`);
   dbMod.onValue(
     telRef,
     (snap) => {
       const t = snap.val();
       if (!t) {
+        latestTelemetry = null;
+        el.telemetryBar.classList.remove("missed");
         el.deviceDot.className = "status-dot";
         el.deviceStateText.textContent = "Waiting for EE02 first boot...";
         return;
       }
+      latestTelemetry = t;
+
       if (t.activeImageId) {
         const prevBase = activeFrameBaseId;
         activeFrameBaseId = String(t.activeImageId).split("__r")[0];
@@ -1242,13 +1345,14 @@ function subscribeDeviceTelemetry() {
           renderLibraryLists();
         }
       }
-      const isBusy = t.status && t.status.toLowerCase().includes("refresh");
-      el.deviceDot.className = "status-dot " + (isBusy ? "busy" : "online");
-      const bat = t.batteryV ? `${Number(t.batteryV).toFixed(2)}V` : "--";
-      const rssi = t.rssi ? `${t.rssi} dBm` : "";
-      el.deviceStateText.textContent = `EE02: ${t.status || "Online"} • ${bat} ${rssi}`;
+
+      renderTelemetryStatusBar();
+      if (!telemetryTickerId) {
+        telemetryTickerId = setInterval(renderTelemetryStatusBar, 1000);
+      }
     },
     (err) => {
+      el.telemetryBar.classList.remove("missed");
       el.deviceDot.className = "status-dot";
       el.deviceStateText.textContent = `Telemetry unavailable (${err.code})`;
     }
@@ -1277,46 +1381,172 @@ function getDeviceConfigObject() {
   };
 }
 
-// -------------------- Saved Library (Recent 10 + Permanent Favorites) --------------------
-let didCheckBackfill = false;
+// -------------------- Saved Library (Normalized image_blobs + Link-Only Lists) --------------------
+const imageMetaMap = new Map();      // imageId -> { imageId, label, algo, mount, rawBytes, compressedBytes, createdAt, createdBy }
+const metaUnsubscribers = new Map(); // imageId -> unsubscribe fn
+let currentPointerObj = null;        // /images/current -> { imageId, setAt, setBy }
+let didRunLegacyMigration = false;
+
+function syncImageMetaWatchers() {
+  if (!fbDb || !fbModules) return;
+  const { dbMod } = fbModules;
+
+  const activeIds = new Set([
+    ...Object.keys(recentItemsMap),
+    ...Object.keys(favoriteItemsMap),
+    ...(currentPointerObj?.imageId ? [currentPointerObj.imageId] : [])
+  ]);
+
+  // Detach removed IDs
+  for (const [id, unsub] of metaUnsubscribers.entries()) {
+    if (!activeIds.has(id)) {
+      unsub();
+      metaUnsubscribers.delete(id);
+      imageMetaMap.delete(id);
+    }
+  }
+
+  // Subscribe ONLY to lightweight ~200B /image_blobs/{id}/meta (never pulls 250KB zlibB64!)
+  for (const id of activeIds) {
+    if (metaUnsubscribers.has(id)) continue;
+    const metaRef = dbMod.ref(fbDb, `image_blobs/${id}/meta`);
+    const unsub = dbMod.onValue(metaRef, (snap) => {
+      const m = snap.val();
+      if (m) {
+        imageMetaMap.set(id, m);
+      } else {
+        imageMetaMap.delete(id);
+      }
+      if (activeViewTab === "library") {
+        renderLibraryLists();
+      }
+    });
+    metaUnsubscribers.set(id, unsub);
+  }
+}
+
+// Seamless 1-time upgrade of any pre-normalization records in RTDB (Admin only)
+async function migrateLegacySchemaIfNeeded() {
+  if (didRunLegacyMigration || currentUserRole !== "admin" || !fbDb) return;
+  didRunLegacyMigration = true;
+
+  const { dbMod } = fbModules;
+  try {
+    const [curSnap, recSnap, favSnap] = await Promise.all([
+      dbMod.get(dbMod.ref(fbDb, "images/current")),
+      dbMod.get(dbMod.ref(fbDb, "gallery/recent")),
+      dbMod.get(dbMod.ref(fbDb, "gallery/favorites"))
+    ]);
+
+    const cur = curSnap.val();
+    const rec = recSnap.val() || {};
+    const fav = favSnap.val() || {};
+
+    // 1. If /images/current still holds legacy inline zlibB64, move image data to /image_blobs/{baseId} and convert to link
+    if (cur && cur.zlibB64 && cur.imageId) {
+      const baseId = String(cur.imageId).split("__r")[0];
+      const existingBlob = (await dbMod.get(dbMod.ref(fbDb, `image_blobs/${baseId}`))).val();
+      if (!existingBlob || !existingBlob.meta) {
+        const compBytes = cur.compressedBytes || Math.round((cur.zlibB64.length * 3) / 4);
+        await dbMod.set(dbMod.ref(fbDb, `image_blobs/${baseId}`), {
+          meta: {
+            imageId: baseId,
+            label: existingBlob?.meta?.label || "",
+            algo: cur.algo || existingBlob?.algo || "atkinson",
+            mount: cur.mount || existingBlob?.mount || "landscape_left",
+            rawBytes: 960000,
+            compressedBytes: compBytes,
+            createdAt: cur.updatedAt || Date.now(),
+            createdBy: cur.updatedBy || currentUser.email
+          },
+          zlibB64: cur.zlibB64
+        });
+      }
+      await dbMod.set(dbMod.ref(fbDb, "images/current"), {
+        imageId: baseId,
+        setAt: cur.updatedAt || Date.now(),
+        setBy: cur.updatedBy || currentUser.email
+      });
+      if (!rec[baseId]) {
+        await dbMod.set(dbMod.ref(fbDb, `gallery/recent/${baseId}`), {
+          imageId: baseId,
+          sentAt: cur.updatedAt || Date.now(),
+          sentBy: cur.updatedBy || currentUser.email
+        });
+      }
+    }
+
+    // 2. Normalize any legacy gallery/recent & gallery/favorites entries that still store image metadata directly
+    const legacyIds = new Set([...Object.keys(rec), ...Object.keys(fav)]);
+    for (const id of legacyIds) {
+      const rItem = rec[id];
+      const fItem = fav[id];
+      const needsRecTrim = rItem && (!rItem.sentAt || "algo" in rItem || "mount" in rItem);
+      const needsFavTrim = fItem && ("algo" in fItem || "mount" in fItem || "createdAt" in fItem);
+
+      const metaSnap = await dbMod.get(dbMod.ref(fbDb, `image_blobs/${id}/meta`));
+      if (!metaSnap.exists()) {
+        const rawBlobSnap = await dbMod.get(dbMod.ref(fbDb, `image_blobs/${id}`));
+        const rawBlob = rawBlobSnap.val();
+        if (rawBlob && rawBlob.zlibB64) {
+          const src = fItem || rItem || {};
+          await dbMod.set(dbMod.ref(fbDb, `image_blobs/${id}`), {
+            meta: {
+              imageId: id,
+              label: src.label || "",
+              algo: rawBlob.algo || src.algo || "atkinson",
+              mount: rawBlob.mount || src.mount || "landscape_left",
+              rawBytes: 960000,
+              compressedBytes: src.compressedBytes || Math.round((rawBlob.zlibB64.length * 3) / 4),
+              createdAt: src.createdAt || src.sentAt || Date.now(),
+              createdBy: src.createdBy || src.sentBy || currentUser.email
+            },
+            zlibB64: rawBlob.zlibB64
+          });
+        }
+      }
+
+      if (needsRecTrim) {
+        await dbMod.set(dbMod.ref(fbDb, `gallery/recent/${id}`), {
+          imageId: id,
+          sentAt: rItem.sentAt || rItem.createdAt || Date.now(),
+          sentBy: rItem.sentBy || rItem.createdBy || currentUser.email
+        });
+      }
+      if (needsFavTrim) {
+        await dbMod.set(dbMod.ref(fbDb, `gallery/favorites/${id}`), {
+          imageId: id,
+          favoritedAt: fItem.favoritedAt || fItem.createdAt || Date.now(),
+          favoritedBy: fItem.favoritedBy || fItem.createdBy || currentUser.email
+        });
+      }
+    }
+  } catch (e) {
+    console.warn("Legacy schema check note:", e);
+  }
+}
 
 function subscribeGalleryLists() {
   const { dbMod } = fbModules;
 
-  dbMod.onValue(dbMod.ref(fbDb, "gallery/recent"), async (snap) => {
+  migrateLegacySchemaIfNeeded();
+
+  dbMod.onValue(dbMod.ref(fbDb, "images/current"), (snap) => {
+    currentPointerObj = snap.val() || null;
+    syncImageMetaWatchers();
+    if (activeViewTab === "library") renderLibraryLists();
+  });
+
+  dbMod.onValue(dbMod.ref(fbDb, "gallery/recent"), (snap) => {
     recentItemsMap = snap.val() || {};
+    syncImageMetaWatchers();
     updateLibraryCounters();
     if (activeViewTab === "library") renderLibraryLists();
-
-    // One-time convenience backfill: if gallery is completely new, import /images/current if present!
-    if (!didCheckBackfill && Object.keys(recentItemsMap).length === 0 && Object.keys(favoriteItemsMap).length === 0) {
-      didCheckBackfill = true;
-      try {
-        const curSnap = await dbMod.get(dbMod.ref(fbDb, "images/current"));
-        const cur = curSnap.val();
-        if (cur && cur.imageId && cur.zlibB64) {
-          const baseId = String(cur.imageId).split("__r")[0];
-          const blobObj = { zlibB64: cur.zlibB64, mount: cur.mount || "landscape_left", algo: cur.algo || "atkinson" };
-          await dbMod.set(dbMod.ref(fbDb, `image_blobs/${baseId}`), blobObj);
-          await saveBlobToLocalCache(baseId, blobObj);
-          await dbMod.set(dbMod.ref(fbDb, `gallery/recent/${baseId}`), {
-            imageId: baseId,
-            label: "",
-            algo: cur.algo || "atkinson",
-            mount: cur.mount || "landscape_left",
-            compressedBytes: cur.compressedBytes || Math.round((cur.zlibB64.length * 3) / 4),
-            createdAt: cur.updatedAt || Date.now(),
-            createdBy: cur.updatedBy || currentUser.email
-          });
-        }
-      } catch (_) {}
-    } else {
-      didCheckBackfill = true;
-    }
   });
 
   dbMod.onValue(dbMod.ref(fbDb, "gallery/favorites"), (snap) => {
     favoriteItemsMap = snap.val() || {};
+    syncImageMetaWatchers();
     updateLibraryCounters();
     if (activeViewTab === "library") renderLibraryLists();
   });
@@ -1333,22 +1563,24 @@ function updateLibraryCounters() {
 
 async function pruneOldRecentItems() {
   const { dbMod } = fbModules;
-  const [recSnap, favSnap] = await Promise.all([
+  const [recSnap, favSnap, curSnap] = await Promise.all([
     dbMod.get(dbMod.ref(fbDb, "gallery/recent")),
-    dbMod.get(dbMod.ref(fbDb, "gallery/favorites"))
+    dbMod.get(dbMod.ref(fbDb, "gallery/favorites")),
+    dbMod.get(dbMod.ref(fbDb, "images/current"))
   ]);
   const rec = recSnap.val() || {};
   const fav = favSnap.val() || {};
+  const curId = curSnap.val()?.imageId || "";
 
-  const sorted = Object.values(rec).sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+  const sorted = Object.values(rec).sort((a, b) => (b.sentAt || b.createdAt || 0) - (a.sentAt || a.createdAt || 0));
   if (sorted.length <= MAX_RECENT_ITEMS) return;
 
   const overflow = sorted.slice(MAX_RECENT_ITEMS);
-  for (const oldItem of overflow) {
-    const oldId = oldItem.imageId;
+  for (const oldLink of overflow) {
+    const oldId = oldLink.imageId;
     await dbMod.remove(dbMod.ref(fbDb, `gallery/recent/${oldId}`));
-    // Only delete the compressed blob if this frame is NOT starred in Favorites!
-    if (!fav[oldId]) {
+    // Garbage-collect /image_blobs/{oldId} ONLY if neither starred in Favorites nor currently set as /images/current!
+    if (!fav[oldId] && curId !== oldId) {
       await dbMod.remove(dbMod.ref(fbDb, `image_blobs/${oldId}`));
     }
   }
@@ -1356,9 +1588,11 @@ async function pruneOldRecentItems() {
 
 function renderLibraryLists() {
   const favEntries = Object.values(favoriteItemsMap).sort(
-    (a, b) => (b.favoritedAt || b.createdAt || 0) - (a.favoritedAt || a.createdAt || 0)
+    (a, b) => (b.favoritedAt || 0) - (a.favoritedAt || 0)
   );
-  const recEntries = Object.values(recentItemsMap).sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+  const recEntries = Object.values(recentItemsMap).sort(
+    (a, b) => (b.sentAt || b.createdAt || 0) - (a.sentAt || a.createdAt || 0)
+  );
 
   renderLibrarySectionGrid(
     el.favoritesGrid,
@@ -1375,8 +1609,8 @@ function renderLibraryLists() {
   );
 }
 
-function renderLibrarySectionGrid(containerEl, items, listType, emptyText) {
-  if (!items.length) {
+function renderLibrarySectionGrid(containerEl, linkItems, listType, emptyText) {
+  if (!linkItems.length) {
     containerEl.innerHTML = `<p class="empty-note">${escapeHtml(emptyText)}</p>`;
     return;
   }
@@ -1384,18 +1618,26 @@ function renderLibrarySectionGrid(containerEl, items, listType, emptyText) {
   containerEl.innerHTML = "";
   const previewMode = el.selPreviewMode.value;
   const isAdmin = currentUserRole === "admin";
+  const currentPtrId = currentPointerObj?.imageId || "";
 
-  for (const item of items) {
-    const id = item.imageId;
+  for (const link of linkItems) {
+    const id = link.imageId;
+    const meta = imageMetaMap.get(id) || {};
     const isStarred = Boolean(favoriteItemsMap[id]);
-    const displayLabel = favoriteItemsMap[id]?.label || item.label || item.algo || id;
-    const kb = item.compressedBytes ? `${Math.round(item.compressedBytes / 1024)} KB` : "";
-    const dateStr = item.createdAt ? new Date(item.createdAt).toLocaleString() : "";
-    const sender = item.createdBy ? item.createdBy.split("@")[0] : "";
-    const isActive = activeFrameBaseId && activeFrameBaseId === id;
 
+    const displayLabel = meta.label || meta.algo || id;
+    const kb = meta.compressedBytes ? `${Math.round(meta.compressedBytes / 1024)} KB` : "";
+    const eventTime = listType === "favorites" ? link.favoritedAt : (link.sentAt || meta.createdAt);
+    const eventWho = listType === "favorites" ? link.favoritedBy : (link.sentBy || meta.createdBy);
+    const dateStr = eventTime ? new Date(eventTime).toLocaleString() : "";
+    const whoShort = eventWho ? eventWho.split("@")[0] : "";
+    const eventVerb = listType === "favorites" ? "starred" : "sent";
+
+    const isActive = (activeFrameBaseId && activeFrameBaseId === id) || (!activeFrameBaseId && currentPtrId === id);
+
+    const canRename = isAdmin || (meta.createdBy && meta.createdBy === currentUser?.email);
     const canRemoveFav = isAdmin || (favoriteItemsMap[id]?.favoritedBy === currentUser?.email);
-    const canDeleteRecent = isAdmin || (item.createdBy === currentUser?.email);
+    const canDeleteRecent = isAdmin || (link.sentBy === currentUser?.email) || (meta.createdBy === currentUser?.email);
 
     const card = document.createElement("div");
     card.className = "lib-card" + (isActive ? " active-on-frame" : "");
@@ -1408,12 +1650,12 @@ function renderLibrarySectionGrid(containerEl, items, listType, emptyText) {
         <div class="lib-meta-top">
           <div class="lib-title">
             <span>${escapeHtml(displayLabel)}</span>
-            <button class="btn-link btn-rename-item" title="Rename label">✎</button>
+            ${canRename ? `<button class="btn-link btn-rename-item" title="Rename image label">✎</button>` : ""}
           </div>
-          <span class="badge">${escapeHtml(kb)}</span>
+          ${kb ? `<span class="badge">${escapeHtml(kb)}</span>` : ""}
         </div>
         <div class="lib-submeta">
-          ${escapeHtml(item.algo || "")} • ${escapeHtml(dateStr)}${sender ? ` • by ${escapeHtml(sender)}` : ""}
+          ${escapeHtml(meta.algo || "spectra6")}${dateStr ? ` • ${eventVerb} ${escapeHtml(dateStr)}` : ""}${whoShort ? ` by ${escapeHtml(whoShort)}` : ""}
         </div>
         <div class="lib-actions">
           <button class="btn btn-primary btn-sm btn-display-now">Display on Frame</button>
@@ -1432,20 +1674,23 @@ function renderLibrarySectionGrid(containerEl, items, listType, emptyText) {
 
     containerEl.appendChild(card);
 
-    // Async unpack compressed 4bpp payload into exact canvas preview
     const thumbBox = card.querySelector(".lib-thumb-box");
     let loadedCanvas = null;
 
     getCachedOrRemoteBlob(id).then(async (blobObj) => {
+      const loadingEl = thumbBox.querySelector(".lib-loading-text");
       if (!blobObj || !blobObj.zlibB64) {
-        thumbBox.querySelector(".lib-loading-text").textContent = "Payload missing";
+        if (loadingEl) loadingEl.textContent = "Payload missing";
         return;
       }
-      loadedCanvas = await unpackZlibBlobToCanvas(id, blobObj.zlibB64, blobObj.mount || item.mount, previewMode);
-      const loadingEl = thumbBox.querySelector(".lib-loading-text");
+      loadedCanvas = await unpackZlibBlobToCanvas(
+        id,
+        blobObj.zlibB64,
+        meta.mount || blobObj.mount || "landscape_left",
+        previewMode
+      );
       if (loadingEl) loadingEl.remove();
 
-      // Clone onto card canvas so multiple cards can show the same cached frame safely
       const c = document.createElement("canvas");
       c.width = loadedCanvas.width;
       c.height = loadedCanvas.height;
@@ -1456,7 +1701,7 @@ function renderLibrarySectionGrid(containerEl, items, listType, emptyText) {
     const openLibModal = () => {
       if (!loadedCanvas) return;
       el.modalTitle.textContent = displayLabel;
-      el.modalSubtitle.textContent = `${loadedCanvas.width}×${loadedCanvas.height} unpacked device frame (${kb})`;
+      el.modalSubtitle.textContent = `${loadedCanvas.width}×${loadedCanvas.height} unpacked device frame${kb ? ` (${kb})` : ""}`;
       el.modalCanvas.width = loadedCanvas.width;
       el.modalCanvas.height = loadedCanvas.height;
       el.modalCanvas.getContext("2d").drawImage(loadedCanvas, 0, 0);
@@ -1466,20 +1711,20 @@ function renderLibrarySectionGrid(containerEl, items, listType, emptyText) {
     thumbBox.addEventListener("click", openLibModal);
     card.querySelector(".btn-lib-inspect").addEventListener("click", openLibModal);
 
-    // Display saved frame on EE02 immediately
+    // Display saved frame on EE02 via pure pointer update (0 KB blob re-upload!)
     card.querySelector(".btn-display-now").addEventListener("click", async (ev) => {
       const btn = ev.currentTarget;
       btn.disabled = true;
-      btn.textContent = "Sending...";
+      btn.textContent = "Setting...";
       try {
-        await pushSavedLibraryItemToFrame(item);
+        await pushSavedLibraryItemToFrame(id, displayLabel);
       } finally {
         btn.disabled = false;
         btn.textContent = "Display on Frame";
       }
     });
 
-    // Toggle Favorite
+    // Toggle Favorite link
     card.querySelector(".btn-star").addEventListener("click", async () => {
       if (isStarred) {
         if (!canRemoveFav) {
@@ -1488,30 +1733,27 @@ function renderLibrarySectionGrid(containerEl, items, listType, emptyText) {
         }
         await removeFavoriteItem(id);
       } else {
-        await addFavoriteItem(item);
+        await addFavoriteItem(id);
       }
     });
 
-    // Rename Label
-    card.querySelector(".btn-rename-item").addEventListener("click", async () => {
-      const next = prompt("Enter a name for this frame:", displayLabel);
-      if (next === null) return;
-      const trimmed = next.trim();
-      const { dbMod } = fbModules;
-      try {
-        if (favoriteItemsMap[id]) {
-          await dbMod.update(dbMod.ref(fbDb, `gallery/favorites/${id}`), { label: trimmed });
+    // Rename single source of truth: /image_blobs/{id}/meta/label
+    const renameBtn = card.querySelector(".btn-rename-item");
+    if (renameBtn) {
+      renameBtn.addEventListener("click", async () => {
+        const next = prompt("Enter a label for this image:", meta.label || displayLabel);
+        if (next === null) return;
+        const { dbMod } = fbModules;
+        try {
+          await dbMod.set(dbMod.ref(fbDb, `image_blobs/${id}/meta/label`), next.trim());
+          showToast("Updated image label!");
+        } catch (err) {
+          showToast(`Rename failed: ${err.message}`);
         }
-        if (recentItemsMap[id]) {
-          await dbMod.update(dbMod.ref(fbDb, `gallery/recent/${id}`), { label: trimmed });
-        }
-        showToast("Renamed frame!");
-      } catch (err) {
-        showToast(`Rename failed: ${err.message}`);
-      }
-    });
+      });
+    }
 
-    // Delete from Recent
+    // Delete from Recent link list
     const delBtn = card.querySelector(".btn-delete-recent");
     if (delBtn) {
       delBtn.addEventListener("click", () => deleteRecentItem(id));
@@ -1519,17 +1761,11 @@ function renderLibrarySectionGrid(containerEl, items, listType, emptyText) {
   }
 }
 
-async function addFavoriteItem(item) {
+async function addFavoriteItem(imageId) {
   const { dbMod } = fbModules;
   try {
-    await dbMod.set(dbMod.ref(fbDb, `gallery/favorites/${item.imageId}`), {
-      imageId: item.imageId,
-      label: item.label || item.algo || item.imageId,
-      algo: item.algo || "atkinson",
-      mount: item.mount || "landscape_left",
-      compressedBytes: item.compressedBytes || 0,
-      createdAt: item.createdAt || Date.now(),
-      createdBy: item.createdBy || currentUser.email,
+    await dbMod.set(dbMod.ref(fbDb, `gallery/favorites/${imageId}`), {
+      imageId,
       favoritedAt: Date.now(),
       favoritedBy: currentUser.email
     });
@@ -1543,8 +1779,9 @@ async function removeFavoriteItem(imageId) {
   const { dbMod } = fbModules;
   try {
     await dbMod.remove(dbMod.ref(fbDb, `gallery/favorites/${imageId}`));
-    // Garbage-collect blob ONLY if it has already aged out of Recent (Last 10)!
-    if (!recentItemsMap[imageId]) {
+    const curId = currentPointerObj?.imageId || "";
+    // Garbage-collect /image_blobs/{imageId} ONLY if not in Recent AND not currently set as /images/current!
+    if (!recentItemsMap[imageId] && curId !== imageId) {
       await dbMod.remove(dbMod.ref(fbDb, `image_blobs/${imageId}`));
     }
     showToast("Removed from Favorites.");
@@ -1557,8 +1794,9 @@ async function deleteRecentItem(imageId) {
   const { dbMod } = fbModules;
   try {
     await dbMod.remove(dbMod.ref(fbDb, `gallery/recent/${imageId}`));
-    // Garbage-collect blob ONLY if NOT starred in Favorites!
-    if (!favoriteItemsMap[imageId]) {
+    const curId = currentPointerObj?.imageId || "";
+    // Garbage-collect /image_blobs/{imageId} ONLY if neither starred in Favorites nor set as /images/current!
+    if (!favoriteItemsMap[imageId] && curId !== imageId) {
       await dbMod.remove(dbMod.ref(fbDb, `image_blobs/${imageId}`));
     }
     showToast("Deleted from Recent History.");
@@ -1567,120 +1805,50 @@ async function deleteRecentItem(imageId) {
   }
 }
 
-// Re-pack an existing 960,000-byte 4bpp Seeed_GFX buffer from one physical ribbon mount to another
-function reorientPacked4BppBuffer(srcPacked, fromMount, toMount) {
-  if (fromMount === toMount) return srcPacked;
-
-  const NATIVE_W = 1200;
-  const NATIVE_H = 1600;
-  const fromLand = fromMount === "landscape_left" || fromMount === "landscape_right";
-  const srcW = fromLand ? 1600 : 1200;
-  const srcH = fromLand ? 1200 : 1600;
-
-  const toLand = toMount === "landscape_left" || toMount === "landscape_right";
-  const dstW = toLand ? 1600 : 1200;
-  const dstH = toLand ? 1200 : 1600;
-
-  const dstPacked = new Uint8Array((NATIVE_W * NATIVE_H) / 2);
-  dstPacked.fill(0x00); // Default TFT_WHITE (0x0)
-
-  const offX = Math.floor((dstW - srcW) / 2);
-  const offY = Math.floor((dstH - srcH) / 2);
-
-  for (let sy = 0; sy < srcH; sy++) {
-    const dy = sy + offY;
-    if (dy < 0 || dy >= dstH) continue;
-
-    for (let sx = 0; sx < srcW; sx++) {
-      const dx = sx + offX;
-      if (dx < 0 || dx >= dstW) continue;
-
-      let sbx, sby;
-      if (fromMount === "landscape_left") { sbx = sy; sby = 1599 - sx; }
-      else if (fromMount === "landscape_right") { sbx = 1199 - sy; sby = sx; }
-      else if (fromMount === "portrait_bottom") { sbx = 1199 - sx; sby = 1599 - sy; }
-      else { sbx = sx; sby = sy; }
-
-      const sByte = srcPacked[(sby * NATIVE_W + sbx) >> 1];
-      const nibble = (sbx & 1) === 0 ? (sByte >> 4) & 0x0F : sByte & 0x0F;
-
-      let dbx, dby;
-      if (toMount === "landscape_left") { dbx = dy; dby = 1599 - dx; }
-      else if (toMount === "landscape_right") { dbx = 1199 - dy; dby = dx; }
-      else if (toMount === "portrait_bottom") { dbx = 1199 - dx; dby = 1599 - dy; }
-      else { dbx = dx; dby = dy; }
-
-      const dIdx = (dby * NATIVE_W + dbx) >> 1;
-      if ((dbx & 1) === 0) {
-        dstPacked[dIdx] = (nibble << 4) | (dstPacked[dIdx] & 0x0F);
-      } else {
-        dstPacked[dIdx] = (dstPacked[dIdx] & 0xF0) | nibble;
-      }
-    }
-  }
-  return dstPacked;
-}
-
-async function pushSavedLibraryItemToFrame(item) {
+// Set an existing /image_blobs/{imageId} as current using pure ~100-byte link updates (zero blob duplication!)
+async function pushSavedLibraryItemToFrame(imageId, displayLabel = "") {
   const { dbMod } = fbModules;
   try {
-    const blobObj = await getCachedOrRemoteBlob(item.imageId);
-    if (!blobObj || !blobObj.zlibB64) {
-      showToast("Compressed frame payload not found in Firebase.");
-      return;
-    }
+    const now = Date.now();
+    // Unique trigger ID `${imageId}__r${now}` forces ESP32 refresh even if re-displaying the same image after clearing white
+    const triggerImageId = `${imageId}__r${now}`;
 
-    const storedMount = blobObj.mount || item.mount || "landscape_left";
-    const targetMount = el.selMount.value || storedMount;
-
-    let outB64 = blobObj.zlibB64;
-    let outCompressedBytes = item.compressedBytes || Math.round((blobObj.zlibB64.length * 3) / 4);
-
-    // Automatically re-orient saved frame if physical frame ribbon mount changed since upload!
-    if (storedMount !== targetMount) {
-      const srcPacked = await zlibDecompressBytes(base64ToUint8(blobObj.zlibB64));
-      const repacked = reorientPacked4BppBuffer(srcPacked, storedMount, targetMount);
-      const recompressed = await zlibCompressBytes(repacked);
-      outB64 = uint8ToBase64(recompressed);
-      outCompressedBytes = recompressed.length;
-    }
-
-    // Unique trigger ID `${baseId}__r${timestamp}` ensures ESP32 always refreshes even if re-sending the same favorite!
-    const triggerImageId = `${item.imageId}__r${Date.now()}`;
-
-    await dbMod.set(dbMod.ref(fbDb, "images/current"), {
-      imageId: triggerImageId,
-      algo: blobObj.algo || item.algo || "saved",
-      mount: targetMount,
-      rawBytes: 960000,
-      compressedBytes: outCompressedBytes,
-      zlibB64: outB64,
-      updatedAt: Date.now(),
-      updatedBy: currentUser.email
-    });
+    await Promise.all([
+      dbMod.set(dbMod.ref(fbDb, "images/current"), {
+        imageId,
+        setAt: now,
+        setBy: currentUser.email
+      }),
+      dbMod.set(dbMod.ref(fbDb, `gallery/recent/${imageId}`), {
+        imageId,
+        sentAt: now,
+        sentBy: currentUser.email
+      })
+    ]);
 
     const controlPatch =
       currentUserRole === "admin"
         ? {
             imageId: triggerImageId,
             command: "none",
-            updatedAt: Date.now(),
+            updatedAt: now,
             updatedBy: currentUser.email
           }
         : {
             imageId: triggerImageId,
-            updatedAt: Date.now(),
+            updatedAt: now,
             updatedBy: currentUser.email
           };
 
     await dbMod.update(dbMod.ref(fbDb, `devices/${DEVICE_ID}/control`), controlPatch);
-    showToast(`Sent '${item.label || item.algo}' to EE02!`);
+    pruneOldRecentItems().catch(() => {});
+    showToast(`Set '${displayLabel || imageId}' as active frame!`);
   } catch (err) {
     showToast(`Failed to set current frame: ${err.message}`);
   }
 }
 
-// Push selected dithered frame to Firebase RTDB + record in Recent (Last 10) + trigger EE02!
+// Upload new dithered image ONCE to /image_blobs/{imageId}, then write lightweight links to current, recent, and control!
 el.btnSendFrame.addEventListener("click", async () => {
   if (!currentUser || !fbDb || (currentUserRole !== "admin" && currentUserRole !== "guest")) return;
   const origLabel = el.btnSendFrame.textContent;
@@ -1700,34 +1868,38 @@ el.btnSendFrame.addEventListener("click", async () => {
     el.btnSendFrame.textContent = `Uploading (${Math.round(compressed.length / 1024)} KB)...`;
     const { dbMod } = fbModules;
 
-    const blobObj = { zlibB64: b64Payload, mount, algo: selectedAlgoId };
-
-    // 1. Write active frame (/images/current) + deduplicated library blob + Recent metadata
-    await Promise.all([
-      dbMod.set(dbMod.ref(fbDb, "images/current"), {
-        imageId,
-        algo: selectedAlgoId,
-        mount,
-        rawBytes: rawPacked.length,
-        compressedBytes: compressed.length,
-        zlibB64: b64Payload,
-        updatedAt: now,
-        updatedBy: currentUser.email
-      }),
-      dbMod.set(dbMod.ref(fbDb, `image_blobs/${imageId}`), blobObj),
-      dbMod.set(dbMod.ref(fbDb, `gallery/recent/${imageId}`), {
+    // 1. Write full image record ONCE to /image_blobs/{imageId}
+    await dbMod.set(dbMod.ref(fbDb, `image_blobs/${imageId}`), {
+      meta: {
         imageId,
         label: "",
         algo: selectedAlgoId,
         mount,
+        rawBytes: rawPacked.length,
         compressedBytes: compressed.length,
         createdAt: now,
         createdBy: currentUser.email
+      },
+      zlibB64: b64Payload
+    });
+
+    await saveBlobToLocalCache(imageId, { zlibB64: b64Payload, mount, algo: selectedAlgoId });
+
+    // 2. Write lightweight relational links to /images/current and /gallery/recent/{imageId}
+    await Promise.all([
+      dbMod.set(dbMod.ref(fbDb, "images/current"), {
+        imageId,
+        setAt: now,
+        setBy: currentUser.email
       }),
-      saveBlobToLocalCache(imageId, blobObj)
+      dbMod.set(dbMod.ref(fbDb, `gallery/recent/${imageId}`), {
+        imageId,
+        sentAt: now,
+        sentBy: currentUser.email
+      })
     ]);
 
-    // 2. Trigger EE02 SSE listener immediately
+    // 3. Trigger EE02 SSE listener
     const controlPatch =
       currentUserRole === "admin"
         ? {
@@ -1745,12 +1917,12 @@ el.btnSendFrame.addEventListener("click", async () => {
 
     await dbMod.update(dbMod.ref(fbDb, `devices/${DEVICE_ID}/control`), controlPatch);
 
-    // 3. Auto-prune Recent History beyond the newest 10 (preserving any Favorited blobs)
+    // 4. Auto-prune Recent History beyond 10 (preserving Favorited & Current blobs)
     pruneOldRecentItems().catch((e) => console.warn("Prune warning:", e));
 
     const ratioPct = Math.round((compressed.length / rawPacked.length) * 100);
     showToast(
-      `Sent ${selectedAlgoId} to EE02 & saved to Recent! (${Math.round(compressed.length / 1024)} KB, ${ratioPct}%)`
+      `Sent ${selectedAlgoId} to EE02! (${Math.round(compressed.length / 1024)} KB stored once in image_blobs, ${ratioPct}%)`
     );
   } catch (err) {
     console.error(err);

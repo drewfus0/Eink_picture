@@ -16,18 +16,25 @@
         ".validate": "newData.hasChildren(['email', 'requestedAt']) && newData.child('email').isString() && newData.child('email').val().length <= 160 && (!newData.child('displayName').exists() || (newData.child('displayName').isString() && newData.child('displayName').val().length <= 100)) && (!newData.child('note').exists() || (newData.child('note').isString() && newData.child('note').val().length <= 120)) && newData.child('requestedAt').isNumber()"
       }
     },
+    "image_blobs": {
+      "$imageId": {
+        ".read": "auth != null && (auth.token.email == 'drewfus.d@gmail.com' || auth.token.email == 'ee02@eink.local' || root.child('users').child(auth.uid).child('role').val() == 'guest')",
+        ".write": "auth != null && (auth.token.email == 'drewfus.d@gmail.com' || (root.child('users').child(auth.uid).child('role').val() == 'guest' && ((!data.exists() && newData.exists()) || (!newData.exists() && !root.child('gallery/favorites').child($imageId).exists() && root.child('images/current/imageId').val() !== $imageId))))",
+        ".validate": "newData.hasChildren(['meta', 'zlibB64']) && newData.child('zlibB64').isString() && newData.child('zlibB64').val().length <= 1400000",
+        "meta": {
+          ".validate": "newData.hasChildren(['imageId', 'algo', 'mount', 'createdAt', 'createdBy']) && newData.child('imageId').val() === $imageId && newData.child('algo').isString() && newData.child('algo').val().length <= 40 && newData.child('mount').isString() && newData.child('mount').val().length <= 32 && newData.child('createdAt').isNumber() && newData.child('createdBy').isString() && newData.child('createdBy').val().length <= 160 && (!newData.child('label').exists() || (newData.child('label').isString() && newData.child('label').val().length <= 100))",
+          "label": {
+            ".write": "auth != null && (auth.token.email == 'drewfus.d@gmail.com' || (root.child('users').child(auth.uid).child('role').val() == 'guest' && data.parent().child('createdBy').val() === auth.token.email))",
+            ".validate": "newData.isString() && newData.val().length <= 100"
+          }
+        }
+      }
+    },
     "images": {
       "current": {
         ".read": "auth != null && (auth.token.email == 'drewfus.d@gmail.com' || auth.token.email == 'ee02@eink.local' || root.child('users').child(auth.uid).child('role').val() == 'guest')",
         ".write": "auth != null && (auth.token.email == 'drewfus.d@gmail.com' || root.child('users').child(auth.uid).child('role').val() == 'guest')",
-        ".validate": "newData.hasChildren(['imageId', 'zlibB64']) && newData.child('imageId').isString() && newData.child('imageId').val().length <= 96 && newData.child('zlibB64').isString() && newData.child('zlibB64').val().length <= 1400000"
-      }
-    },
-    "image_blobs": {
-      ".read": "auth != null && (auth.token.email == 'drewfus.d@gmail.com' || root.child('users').child(auth.uid).child('role').val() == 'guest')",
-      "$imageId": {
-        ".write": "auth != null && (auth.token.email == 'drewfus.d@gmail.com' || (root.child('users').child(auth.uid).child('role').val() == 'guest' && (newData.exists() || !root.child('gallery/favorites').child($imageId).exists())))",
-        ".validate": "newData.hasChildren(['zlibB64']) && newData.child('zlibB64').isString() && newData.child('zlibB64').val().length <= 1400000 && (!newData.child('mount').exists() || (newData.child('mount').isString() && newData.child('mount').val().length <= 32)) && (!newData.child('algo').exists() || (newData.child('algo').isString() && newData.child('algo').val().length <= 40))"
+        ".validate": "newData.hasChildren(['imageId', 'setAt', 'setBy']) && !newData.hasChild('zlibB64') && newData.child('imageId').isString() && newData.child('imageId').val().length <= 96 && newData.child('setAt').isNumber() && newData.child('setBy').isString() && newData.child('setBy').val().length <= 160"
       }
     },
     "gallery": {
@@ -35,14 +42,14 @@
         ".read": "auth != null && (auth.token.email == 'drewfus.d@gmail.com' || root.child('users').child(auth.uid).child('role').val() == 'guest')",
         "$imageId": {
           ".write": "auth != null && (auth.token.email == 'drewfus.d@gmail.com' || root.child('users').child(auth.uid).child('role').val() == 'guest')",
-          ".validate": "newData.hasChildren(['imageId', 'createdAt']) && newData.child('imageId').isString() && newData.child('imageId').val().length <= 96 && (!newData.child('label').exists() || (newData.child('label').isString() && newData.child('label').val().length <= 100))"
+          ".validate": "newData.hasChildren(['imageId', 'sentAt', 'sentBy']) && !newData.hasChild('zlibB64') && newData.child('imageId').val() === $imageId && newData.child('sentAt').isNumber() && newData.child('sentBy').isString() && newData.child('sentBy').val().length <= 160"
         }
       },
       "favorites": {
         ".read": "auth != null && (auth.token.email == 'drewfus.d@gmail.com' || root.child('users').child(auth.uid).child('role').val() == 'guest')",
         "$imageId": {
           ".write": "auth != null && (auth.token.email == 'drewfus.d@gmail.com' || (root.child('users').child(auth.uid).child('role').val() == 'guest' && (newData.exists() || data.child('favoritedBy').val() === auth.token.email)))",
-          ".validate": "newData.hasChildren(['imageId', 'createdAt']) && newData.child('imageId').isString() && newData.child('imageId').val().length <= 96 && (!newData.child('label').exists() || (newData.child('label').isString() && newData.child('label').val().length <= 100))"
+          ".validate": "newData.hasChildren(['imageId', 'favoritedAt', 'favoritedBy']) && !newData.hasChild('zlibB64') && newData.child('imageId').val() === $imageId && newData.child('favoritedAt').isNumber() && newData.child('favoritedBy').isString() && newData.child('favoritedBy').val().length <= 160"
         }
       }
     },
